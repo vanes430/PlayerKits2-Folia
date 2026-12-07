@@ -2,6 +2,7 @@ package pk.ajneb97.database;
 
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.FileConfiguration;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import pk.ajneb97.PlayerKits2;
 import pk.ajneb97.managers.MessagesManager;
 import pk.ajneb97.model.PlayerData;
@@ -14,11 +15,19 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.*;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MySQLConnection {
 
     private PlayerKits2 plugin;
     private HikariConnection connection;
+    private final Queue<Runnable> writeQueue = new ConcurrentLinkedQueue<>();
+    private final Object writeLock = new Object();
+    private final AtomicBoolean draining = new AtomicBoolean(false);
+    private ScheduledTask writeTask;
+    private boolean shuttingDown;
 
     public MySQLConnection(PlayerKits2 plugin){
         this.plugin = plugin;
@@ -28,20 +37,94 @@ public class MySQLConnection {
         FileConfiguration config = plugin.getConfigsManager().getMainConfigManager().getConfig();
         try {
             connection = new HikariConnection(config);
-            connection.getHikari().getConnection();
             createTables();
+            startWriteWorker();
             Bukkit.getConsoleSender().sendMessage(MessagesManager.getLegacyColoredMessage(plugin.prefix+" &aSuccessfully connected to the Database."));
         }catch(Exception e) {
             Bukkit.getConsoleSender().sendMessage(MessagesManager.getLegacyColoredMessage(plugin.prefix+" &cError while connecting to the Database."));
         }
     }
 
-    public Connection getConnection() {
-        try {
-            return connection.getHikari().getConnection();
-        } catch (Exception e) {
+    public Connection getConnection() throws SQLException {
+        if(connection == null){
+            throw new SQLException("MySQL connection is not initialized");
+        }
+        return connection.getHikari().getConnection();
+    }
+
+    private void enqueue(Runnable task){
+        synchronized(writeLock){
+            if(shuttingDown){
+                return;
+            }
+            writeQueue.add(task);
+            if(writeTask == null || writeTask.isCancelled()){
+                startWriteWorkerLocked();
+            }
+        }
+    }
+
+    private void startWriteWorker(){
+        synchronized(writeLock){
+            startWriteWorkerLocked();
+        }
+    }
+
+    private void startWriteWorkerLocked(){
+        if(shuttingDown || (writeTask != null && !writeTask.isCancelled())){
+            return;
+        }
+        writeTask = Bukkit.getAsyncScheduler().runAtFixedRate(plugin, task -> {
+                if(shuttingDown || !draining.compareAndSet(false,true)){
+                    return;
+                }
+                try{
+                    Runnable queuedTask;
+                    while((queuedTask = writeQueue.poll()) != null){
+                        runWriteTask(queuedTask);
+                    }
+                }finally{
+                    draining.set(false);
+                }
+        }, 50L, 50L, TimeUnit.MILLISECONDS);
+    }
+
+    private void runWriteTask(Runnable task){
+        try{
+            task.run();
+        }catch(Exception e){
             e.printStackTrace();
-            return null;
+        }
+    }
+
+    public void shutdown(){
+        synchronized(writeLock){
+            shuttingDown = true;
+            if(writeTask != null){
+                writeTask.cancel();
+                writeTask = null;
+            }
+        }
+
+        while(draining.get()){
+            try{
+                Thread.sleep(1);
+            }catch(InterruptedException e){
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+
+        Runnable queuedTask;
+        while((queuedTask = writeQueue.poll()) != null){
+            runWriteTask(queuedTask);
+        }
+
+        synchronized(writeLock){
+            if(connection != null){
+                connection.disable();
+                connection = null;
+            }
         }
     }
 
@@ -73,63 +156,62 @@ public class MySQLConnection {
     public void getPlayer(String uuid, GenericCallback<PlayerData> callback){
         Bukkit.getAsyncScheduler().runNow(plugin, task -> {
             PlayerData player = null;
-            try(Connection connection = getConnection()){
-                PreparedStatement statement = connection.prepareStatement(
-                        "SELECT playerkits_players.UUID, playerkits_players.PLAYER_NAME, " +
-                                "playerkits_players_kits.NAME, " +
-                                "playerkits_players_kits.COOLDOWN, " +
-                                "playerkits_players_kits.ONE_TIME, " +
-                                "playerkits_players_kits.BOUGHT " +
-                                "FROM playerkits_players LEFT JOIN playerkits_players_kits " +
-                                "ON playerkits_players.UUID = playerkits_players_kits.UUID " +
-                                "WHERE playerkits_players.UUID = ?");
+                try(Connection connection = getConnection()){
+                    PreparedStatement statement = connection.prepareStatement(
+                            "SELECT playerkits_players.UUID, playerkits_players.PLAYER_NAME, " +
+                                    "playerkits_players_kits.NAME, " +
+                                    "playerkits_players_kits.COOLDOWN, " +
+                                    "playerkits_players_kits.ONE_TIME, " +
+                                    "playerkits_players_kits.BOUGHT " +
+                                    "FROM playerkits_players LEFT JOIN playerkits_players_kits " +
+                                    "ON playerkits_players.UUID = playerkits_players_kits.UUID " +
+                                    "WHERE playerkits_players.UUID = ?");
 
-                statement.setString(1, uuid);
-                ResultSet result = statement.executeQuery();
+                    statement.setString(1, uuid);
+                    ResultSet result = statement.executeQuery();
+                    while(result.next()){
+                        UUID uuidResult = UUID.fromString(result.getString("UUID"));
+                        String playerName = result.getString("PLAYER_NAME");
+                        String kitName = result.getString("NAME");
+                        long cooldown = result.getLong("COOLDOWN");
+                        boolean oneTime = result.getBoolean("ONE_TIME");
+                        boolean bought = result.getBoolean("BOUGHT");
+                        if(player == null){
+                            player = new PlayerData(uuidResult,playerName);
+                        }
+                        if(kitName != null){
+                            PlayerDataKit playerDataKit = new PlayerDataKit(kitName);
+                            playerDataKit.setCooldown(cooldown);
+                            playerDataKit.setOneTime(oneTime);
+                            playerDataKit.setBought(bought);
+                            player.addKit(playerDataKit);
+                        }
+                    }
 
-                while(result.next()){
-                    UUID uuidResult = UUID.fromString(result.getString("UUID"));
-                    String playerName = result.getString("PLAYER_NAME");
-                    String kitName = result.getString("NAME");
-                    long cooldown = result.getLong("COOLDOWN");
-                    boolean oneTime = result.getBoolean("ONE_TIME");
-                    boolean bought = result.getBoolean("BOUGHT");
-                    if(player == null){
-                        player = new PlayerData(uuidResult,playerName);
-                    }
-                    if(kitName != null){
-                        PlayerDataKit playerDataKit = new PlayerDataKit(kitName);
-                        playerDataKit.setCooldown(cooldown);
-                        playerDataKit.setOneTime(oneTime);
-                        playerDataKit.setBought(bought);
-                        player.addKit(playerDataKit);
-                    }
+                    PlayerData finalPlayer = player;
+                Bukkit.getGlobalRegionScheduler().run(plugin, task1 -> callback.onDone(finalPlayer));
+                } catch (SQLException e) {
+                    e.printStackTrace();
                 }
-
-                PlayerData finalPlayer = player;
-                Bukkit.getGlobalRegionScheduler().run(plugin, task1 -> {
-                    callback.onDone(finalPlayer);
-                });
-            } catch (SQLException e) {
-                e.printStackTrace();
-            }
         });
     }
 
     public void createPlayer(PlayerData player, SimpleCallback callback){
-        Bukkit.getAsyncScheduler().runNow(plugin, task -> {
+        final String uuid = player.getUuid().toString();
+        final String playerName = player.getName();
+        final SimpleCallback finalCallback = callback;
+        enqueue(() -> {
             try(Connection connection = getConnection()){
-                PreparedStatement statement = connection.prepareStatement(
+                try(PreparedStatement statement = connection.prepareStatement(
                         "INSERT INTO playerkits_players " +
-                                "(UUID, PLAYER_NAME) VALUE (?,?)");
+                                "(UUID, PLAYER_NAME) VALUE (?,?)")){
 
-                statement.setString(1, player.getUuid().toString());
-                statement.setString(2, player.getName());
-                statement.executeUpdate();
+                    statement.setString(1, uuid);
+                    statement.setString(2, playerName);
+                    statement.executeUpdate();
 
-                Bukkit.getGlobalRegionScheduler().run(plugin, task1 -> {
-                    callback.onDone();
-                });
+                    Bukkit.getGlobalRegionScheduler().run(plugin, task -> finalCallback.onDone());
+                }
             } catch (SQLException e) {
                 e.printStackTrace();
             }
@@ -137,15 +219,18 @@ public class MySQLConnection {
     }
 
     public void updatePlayerName(PlayerData player){
-        Bukkit.getAsyncScheduler().runNow(plugin, task -> {
+        final String uuid = player.getUuid().toString();
+        final String playerName = player.getName();
+        enqueue(() -> {
             try(Connection connection = getConnection()){
-                PreparedStatement statement = connection.prepareStatement(
+                try(PreparedStatement statement = connection.prepareStatement(
                         "UPDATE playerkits_players SET " +
-                                "PLAYER_NAME=? WHERE UUID=?");
+                                "PLAYER_NAME=? WHERE UUID=?")){
 
-                statement.setString(1, player.getName());
-                statement.setString(2, player.getUuid().toString());
-                statement.executeUpdate();
+                    statement.setString(1, playerName);
+                    statement.setString(2, uuid);
+                    statement.executeUpdate();
+                }
             } catch (SQLException e) {
                 e.printStackTrace();
             }
@@ -153,33 +238,39 @@ public class MySQLConnection {
     }
 
     public void updateKit(PlayerData player,PlayerDataKit kit,boolean mustCreate){
-        Bukkit.getAsyncScheduler().runNow(plugin, task -> {
+        final String uuid = player.getUuid().toString();
+        final String kitName = kit.getName();
+        final long cooldown = kit.getCooldown();
+        final boolean oneTime = kit.isOneTime();
+        final boolean bought = kit.isBought();
+        final boolean create = mustCreate;
+        enqueue(() -> {
             try(Connection connection = getConnection()){
-                PreparedStatement statement = null;
-                if(mustCreate){
-                    // Insert
-                    statement = connection.prepareStatement(
+                if(create){
+                    try(PreparedStatement statement = connection.prepareStatement(
                             "INSERT INTO playerkits_players_kits " +
-                                    "(UUID, NAME, COOLDOWN, ONE_TIME, BOUGHT) VALUE (?,?,?,?,?)");
+                                    "(UUID, NAME, COOLDOWN, ONE_TIME, BOUGHT) VALUE (?,?,?,?,?)")){
 
-                    statement.setString(1, player.getUuid().toString());
-                    statement.setString(2, kit.getName());
-                    statement.setLong(3, kit.getCooldown());
-                    statement.setBoolean(4, kit.isOneTime());
-                    statement.setBoolean(5, kit.isBought());
+                        statement.setString(1, uuid);
+                        statement.setString(2, kitName);
+                        statement.setLong(3, cooldown);
+                        statement.setBoolean(4, oneTime);
+                        statement.setBoolean(5, bought);
+                        statement.executeUpdate();
+                    }
                 }else{
-                    // Update
-                    statement = connection.prepareStatement(
+                    try(PreparedStatement statement = connection.prepareStatement(
                             "UPDATE playerkits_players_kits SET " +
-                                    "COOLDOWN=?, ONE_TIME=?, BOUGHT=? WHERE UUID=? AND NAME=?");
+                                    "COOLDOWN=?, ONE_TIME=?, BOUGHT=? WHERE UUID=? AND NAME=?")){
 
-                    statement.setLong(1, kit.getCooldown());
-                    statement.setBoolean(2, kit.isOneTime());
-                    statement.setBoolean(3, kit.isBought());
-                    statement.setString(4, player.getUuid().toString());
-                    statement.setString(5, kit.getName());
+                        statement.setLong(1, cooldown);
+                        statement.setBoolean(2, oneTime);
+                        statement.setBoolean(3, bought);
+                        statement.setString(4, uuid);
+                        statement.setString(5, kitName);
+                        statement.executeUpdate();
+                    }
                 }
-                statement.executeUpdate();
             } catch (SQLException e) {
                 e.printStackTrace();
             }
@@ -187,24 +278,25 @@ public class MySQLConnection {
     }
 
     public void resetKit(String uuid,String kitName,boolean all){
-        Bukkit.getAsyncScheduler().runNow(plugin, task -> {
+        enqueue(() -> {
             try(Connection connection = getConnection()){
-                PreparedStatement statement;
                 if(all){
-                    statement = connection.prepareStatement(
+                    try(PreparedStatement statement = connection.prepareStatement(
                             "DELETE FROM playerkits_players_kits " +
-                                    "WHERE NAME=?");
-                    statement.setString(1, kitName);
+                                    "WHERE NAME=?")){
+                        statement.setString(1, kitName);
+                        statement.executeUpdate();
+                    }
                 }else{
-                    statement = connection.prepareStatement(
+                    try(PreparedStatement statement = connection.prepareStatement(
                             "DELETE FROM playerkits_players_kits " +
-                                    "WHERE UUID=? AND NAME=?");
+                                    "WHERE UUID=? AND NAME=?")){
 
-                    statement.setString(1, uuid);
-                    statement.setString(2, kitName);
+                        statement.setString(1, uuid);
+                        statement.setString(2, kitName);
+                        statement.executeUpdate();
+                    }
                 }
-                statement.executeUpdate();
-
             } catch (SQLException e) {
                 e.printStackTrace();
             }
