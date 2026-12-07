@@ -40,3 +40,8 @@ dependency-reduced-pom.xml
 .recommenders
 .idea/
 target/
+
+.gradle/
+build/
+
+!gradle/wrapper/gradle-wrapper.jar

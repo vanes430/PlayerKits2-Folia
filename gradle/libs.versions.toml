@@ -1,0 +1,17 @@
+# Dependency versions. paperApi resolves dynamically to the latest
+# 26.1.2 build instead of pinning a specific build number.
+[versions]
+paperApi = "26.1.2.build.+"
+annotations = "24.0.0"
+hikari = "4.0.3"
+authlib = "1.5.25"
+vault = "1.7"
+placeholderapi = "2.12.2"
+
+[libraries]
+paper-api = { module = "io.papermc.paper:paper-api", version.ref = "paperApi" }
+jetbrains-annotations = { module = "org.jetbrains:annotations", version.ref = "annotations" }
+hikari = { module = "com.zaxxer:HikariCP", version.ref = "hikari" }
+authlib = { module = "com.mojang:authlib", version.ref = "authlib" }
+vault = { module = "com.github.MilkBowl:VaultAPI", version.ref = "vault" }
+placeholderapi = { module = "me.clip:placeholderapi", version.ref = "placeholderapi" }
