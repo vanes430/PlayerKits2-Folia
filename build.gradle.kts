@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "pk.ajneb97"
-version = "1.24.4"
+version = "1.25.2"
 
 extensions.configure<JavaPluginExtension> {
     toolchain {
